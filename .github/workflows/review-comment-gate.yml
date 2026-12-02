@@ -1,0 +1,82 @@
+name: Review comment gate
+
+# A PR can only be merged after someone other than its author leaves a review
+# comment: an inline comment on the diff, or a review submitted with a written
+# body. Plain conversation comments and bare approvals do not count.
+#
+# The result is published as the commit status "review-comment" on the PR head,
+# which the futuro-tech organization ruleset "Require review comment" lists as
+# a required check. The same file lives in every repository of the org; change
+# it in all of them together.
+#
+# A commit status is used instead of this job's own check run because review
+# events are not always attached to the PR's head commit.
+#
+# The job itself always succeeds; only the status decides the merge.
+
+on:
+    pull_request:
+        types: [opened, synchronize, reopened, ready_for_review]
+    pull_request_review:
+        types: [submitted, edited, dismissed]
+    pull_request_review_comment:
+        types: [created, edited, deleted]
+
+permissions:
+    pull-requests: read
+    statuses: write
+
+concurrency:
+    group: review-comment-gate-${{ github.event.pull_request.number }}
+    cancel-in-progress: true
+
+jobs:
+    review-comment:
+        name: review-comment-gate
+        # The hostzone runner group only serves private repositories.
+        runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "hostzone"]') || 'ubuntu-latest' }}
+        timeout-minutes: 5
+        steps:
+            - name: Check for a review comment from someone other than the author
+              uses: actions/github-script@v7
+              with:
+                  script: |
+                      const { owner, repo } = context.repo;
+                      const pull_number = context.payload.pull_request.number;
+
+                      // Re-read the PR: the event payload may carry an older head.
+                      const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+                      const author = pr.user.login;
+                      const byOtherHuman = (user) =>
+                          user && user.login !== author && user.type !== 'Bot';
+                      const hasText = (text) => (text || '').trim().length >= 20;
+
+                      const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                          owner, repo, pull_number, per_page: 100,
+                      });
+                      const reviewWithBody = reviews.find((r) =>
+                          byOtherHuman(r.user) &&
+                          r.state !== 'DISMISSED' &&
+                          hasText(r.body));
+
+                      const inlineComments = await github.paginate(github.rest.pulls.listReviewComments, {
+                          owner, repo, pull_number, per_page: 100,
+                      });
+                      const inlineComment = inlineComments.find((c) =>
+                          byOtherHuman(c.user) && hasText(c.body));
+
+                      const found = reviewWithBody || inlineComment;
+                      const state = found ? 'success' : 'failure';
+                      const description = found
+                          ? `Review comment by ${found.user.login}`
+                          : `Needs a review comment from someone other than ${author}`;
+
+                      await github.rest.repos.createCommitStatus({
+                          owner, repo,
+                          sha: pr.head.sha,
+                          state,
+                          context: 'review-comment',
+                          description: description.slice(0, 140),
+                          target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+                      });
+                      core.info(`${state}: ${description} (head ${pr.head.sha})`);
